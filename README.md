@@ -79,6 +79,9 @@ Copy [`.env.example`](.env.example) and set the variables below.
 | `NINJAONE_CLIENT_SECRET` | For stdio and `AUTH_MODE=env` | OAuth 2.0 Client Secret |
 | `NINJAONE_REGION` | No | Region: `us` (default), `eu`, `oc`, `ca`, `us2`, `fed`, or `jp` |
 | `NINJAONE_SCOPES` | No | OAuth scopes to request. Defaults to `monitoring,management`. Set this if your API app is granted a narrower set — see [OAuth scopes](#oauth-scopes) |
+| `NINJAONE_AUTH` | No | Set to `user` for a technician login instead of client credentials. stdio only — see [Technician login](#technician-login-stdio-only) |
+| `NINJAONE_TOKEN_STORE` | No | Token store for `NINJAONE_AUTH=user`. Defaults to `~/.config/ninjaone-mcp/token.json` |
+| `NINJAONE_AUTH_PORT` | No | Loopback port `npm run auth` listens on. Defaults to `8765`; must match the app's redirect URI |
 | `MCP_TRANSPORT` | No | `stdio` (default) or `http` |
 | `AUTH_MODE` | No | `gateway` (Docker image and Compose default) or `env`. Gateway mode requires `X-Ninja-Client-ID` and `X-Ninja-Client-Secret` on each `/mcp` request and never falls back to `NINJAONE_*`. `env` uses those variables only after S2S auth succeeds. |
 | `CONDUIT_S2S_SECRET` | Yes for HTTP | Service-to-service secret. The HTTP server logs an error and exits non-zero when this is empty or a known placeholder. Compose will not start without it. Never commit a real value. Generate one with `openssl rand -hex 32`. |
@@ -113,6 +116,38 @@ In `AUTH_MODE=gateway`, `/mcp` also requires `X-Ninja-Client-ID` and `X-Ninja-Cl
 | `us2` | `https://us2.ninjarmm.com` |
 | `fed` | `https://fed.ninjarmm.com` |
 | `jp` | `https://jp.ninjarmm.com` |
+
+### Technician login (stdio only)
+
+NinjaOne refuses some calls to a client-credentials token: `POST /v2/ticketing/ticket` and `POST /v2/ticketing/ticket/{id}/comment` answer 403 `user_context_required`. `NINJAONE_AUTH=user` makes the stdio server act as a technician through an authorization-code login. With the variable unset nothing changes.
+
+1. In NinjaOne, **Administration > Apps > API > Client App IDs**, add an app **for this connector only**:
+
+   | Setting | Value |
+   |---------|-------|
+   | Application platform | Web |
+   | Redirect URI | `http://127.0.0.1:8765/callback` (the IPv4 literal, not `localhost`) |
+   | Scopes | Monitoring, Management (add Control to run scripts) |
+   | Allowed grant types | Authorization Code, Refresh Token |
+
+2. Log in once. The command prints a URL, waits for the browser redirect on `127.0.0.1`, and writes the token store (`0600`):
+
+   ```bash
+   export NINJAONE_CLIENT_ID="your-client-id"
+   export NINJAONE_CLIENT_SECRET="your-client-secret"
+   npm run auth
+   ```
+
+3. Start the server with `NINJAONE_AUTH=user` and the same `NINJAONE_CLIENT_ID`, `NINJAONE_CLIENT_SECRET` and `NINJAONE_REGION`.
+
+Notes:
+
+- **Do not share the API app or the token store with another program.** Each refresh returns a new refresh token and burns the old one, so a second holder breaks both.
+- When NinjaOne rejects the refresh token, tool calls fail with a message to run `npm run auth` again. The server never falls back to client credentials.
+- The login requests `NINJAONE_SCOPES` (default `monitoring management`) plus `offline_access`. For `ninjaone_scripts_run`, grant Control on the app and log in with `NINJAONE_SCOPES=monitoring,management,control`. Whether a technician token is accepted for script runs is unmeasured.
+- `ninjaone_scripts_run` keeps its allowlist (`NINJAONE_ALLOWED_SCRIPT_IDS`) and confirmation step in this mode.
+- `MCP_TRANSPORT=http` refuses to start with `NINJAONE_AUTH=user`. Gateway and Worker requests always use their own client credentials.
+- `@wyre-ai/node-ninjaone` has no token-provider option, so this mode replaces two methods on the SDK client's internal `authManager` and refuses to start if they are missing. Follow-up: add a `tokenProvider` option to the SDK and use it here.
 
 ## Usage
 

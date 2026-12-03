@@ -19,6 +19,7 @@
     "build:ui": "vite build && node scripts/embed-ui.mjs",
     "dev": "tsc --watch",
     "start": "node dist/index.js",
+    "auth": "node dist/auth.js",
     "lint": "eslint src",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
