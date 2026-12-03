@@ -10,12 +10,13 @@
  *
  * Not imported by client.ts, so the Worker bundle never pulls in node:fs.
  */
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   getClient,
   getCredentials,
+  setStoredAppCredentials,
   setUserTokenProvider,
   type UserTokenProvider,
 } from "./client.js";
@@ -23,12 +24,24 @@ import {
 const AUTHORIZE_PATH = "/ws/oauth/authorize";
 const TOKEN_PATH = "/ws/oauth/token";
 const EXPIRY_SKEW_MS = 60_000;
+const REQUEST_TIMEOUT_MS = 15_000;
+// Longer than a holder can take (one request plus file writes), so a lock this
+// old belongs to a process that died.
+const LOCK_STALE_MS = 30_000;
+const LOCK_POLL_MS = 50;
 const RERUN = "Run `npm run auth` in the ninjaone-mcp checkout to log in again.";
 
 type Env = Record<string, string | undefined>;
 
+/** Throws on any value other than unset/blank or `user`, so a typo cannot
+ * quietly run on client credentials. */
 export function isUserAuthRequested(env: Env = process.env): boolean {
-  return env.NINJAONE_AUTH?.trim().toLowerCase() === "user";
+  const value = env.NINJAONE_AUTH?.trim().toLowerCase();
+  if (!value) return false;
+  if (value !== "user") {
+    throw new Error('NINJAONE_AUTH must be unset or "user"; refusing to start with another value.');
+  }
+  return true;
 }
 
 export function tokenStorePath(env: Env = process.env): string {
@@ -40,14 +53,22 @@ export interface StoredTokens {
   refresh_token: string;
   /** Epoch milliseconds. */
   expires_at: number;
+  /** The API app, saved by `npm run auth` so the server needs no secret in its environment. */
+  client_id?: string;
+  client_secret?: string;
 }
 
-export interface UserAuthConfig {
+interface AppCredentials {
   clientId: string;
   clientSecret: string;
+}
+
+export interface UserAuthConfig extends AppCredentials {
   baseUrl: string;
   storePath: string;
 }
+
+class LoginRejected extends Error {}
 
 /** Atomic (temp + rename), 0600 in a directory created 0700. chmod on the
  * file, because writeFile's mode is ignored when the temp file already exists. */
@@ -57,6 +78,37 @@ export async function writeTokenStore(path: string, tokens: StoredTokens): Promi
   await writeFile(tmp, JSON.stringify(tokens), { mode: 0o600 });
   await chmod(tmp, 0o600);
   await rename(tmp, path);
+}
+
+/** Cross-process mutex for refreshes: several stdio servers share one store,
+ * and a refresh token can be spent once. */
+async function withStoreLock<T>(storePath: string, fn: () => Promise<T>): Promise<T> {
+  const lock = `${storePath}.lock`;
+  for (;;) {
+    try {
+      await (await open(lock, "wx", 0o600)).close();
+      break;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") {
+        await readTokenStore(storePath); // no store directory: say so
+      }
+      if (code !== "EEXIST") {
+        throw error;
+      }
+      const age = Date.now() - (await stat(lock).then((s) => s.mtimeMs, () => Date.now()));
+      if (age > LOCK_STALE_MS) {
+        await rm(lock, { force: true });
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS));
+      }
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    await rm(lock, { force: true });
+  }
 }
 
 async function readTokenStore(path: string): Promise<StoredTokens> {
@@ -80,17 +132,19 @@ async function readTokenStore(path: string): Promise<StoredTokens> {
 /** POST the token endpoint. Error messages carry the HTTP status and the OAuth
  * error code only -- never a request or response body. */
 async function requestTokens(
-  cfg: UserAuthConfig,
+  baseUrl: string,
+  app: AppCredentials,
   grant: Record<string, string>
 ): Promise<StoredTokens> {
-  const response = await fetch(`${cfg.baseUrl}${TOKEN_PATH}`, {
+  const response = await fetch(`${baseUrl}${TOKEN_PATH}`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
       ...grant,
-      client_id: cfg.clientId,
-      client_secret: cfg.clientSecret,
+      client_id: app.clientId,
+      client_secret: app.clientSecret,
     }).toString(),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!response.ok) {
     const code = await response
@@ -99,7 +153,7 @@ async function requestTokens(
       .catch(() => undefined);
     // NinjaOne answers 400 invalid_token for a dead refresh token.
     if (response.status < 500 && (code === "invalid_grant" || code === "invalid_token")) {
-      throw new Error(`NinjaOne rejected the technician login (${code}). ${RERUN}`);
+      throw new LoginRejected(`NinjaOne rejected the technician login (${code}). ${RERUN}`);
     }
     throw new Error(`NinjaOne token request failed: HTTP ${response.status}`);
   }
@@ -140,64 +194,113 @@ export async function exchangeCode(
   cfg: UserAuthConfig,
   input: { code: string; verifier: string; redirectUri: string }
 ): Promise<void> {
-  const tokens = await requestTokens(cfg, {
+  const tokens = await requestTokens(cfg.baseUrl, cfg, {
     grant_type: "authorization_code",
     code: input.code,
     code_verifier: input.verifier,
     redirect_uri: input.redirectUri,
   });
-  await writeTokenStore(cfg.storePath, tokens);
+  // Under the lock, so a running server's refresh cannot land on top of the new login.
+  await mkdir(dirname(cfg.storePath), { recursive: true, mode: 0o700 });
+  await withStoreLock(cfg.storePath, () =>
+    writeTokenStore(cfg.storePath, {
+      ...tokens,
+      client_id: cfg.clientId,
+      client_secret: cfg.clientSecret,
+    })
+  );
 }
 
-export function createUserTokenProvider(cfg: UserAuthConfig): UserTokenProvider {
+/** `clientId`/`clientSecret` omitted means "use the pair saved in the store". */
+export function createUserTokenProvider(
+  cfg: Pick<UserAuthConfig, "baseUrl" | "storePath"> & Partial<AppCredentials>
+): UserTokenProvider {
   let cached: StoredTokens | undefined;
   let pending: Promise<string> | undefined;
   const fresh = (t: StoredTokens) => t.expires_at > Date.now() + EXPIRY_SKEW_MS;
 
-  // The store is re-read on every miss: another process, or a new
-  // `npm run auth`, may have rotated it since this one last looked.
-  const load = async (force: boolean): Promise<string> => {
-    let tokens = await readTokenStore(cfg.storePath);
-    if (force || !fresh(tokens)) {
-      tokens = await requestTokens(cfg, {
-        grant_type: "refresh_token",
-        refresh_token: tokens.refresh_token,
-      });
-      // Persist before use: the old refresh token is already burned.
-      await writeTokenStore(cfg.storePath, tokens);
+  const refresh = (stored: StoredTokens): Promise<StoredTokens> => {
+    const clientId = cfg.clientId ?? stored.client_id;
+    const clientSecret = cfg.clientSecret ?? stored.client_secret;
+    if (!clientId || !clientSecret) {
+      throw new Error(`The technician token store has no client id and secret. ${RERUN}`);
     }
-    cached = tokens;
-    return tokens.access_token;
+    return requestTokens(
+      cfg.baseUrl,
+      { clientId, clientSecret },
+      { grant_type: "refresh_token", refresh_token: stored.refresh_token }
+    );
   };
-  const single = (force: boolean): Promise<string> =>
-    (pending ??= load(force).finally(() => {
+
+  // `rejected` is the access token NinjaOne just answered 401 to, if any.
+  // The store is re-read under the lock: another process, or a new
+  // `npm run auth`, may already have rotated it.
+  const load = (force: boolean, rejected: string | undefined): Promise<string> =>
+    withStoreLock(cfg.storePath, async () => {
+      const spent = (t: StoredTokens) =>
+        !fresh(t) || (force && (rejected === undefined || t.access_token === rejected));
+      let stored = await readTokenStore(cfg.storePath);
+      if (spent(stored)) {
+        let next: StoredTokens | undefined;
+        try {
+          next = await refresh(stored);
+        } catch (error) {
+          // A different refresh token on disk means another holder won the
+          // race; follow it instead of asking for a new login.
+          const current = error instanceof LoginRejected && (await readTokenStore(cfg.storePath));
+          if (!current || current.refresh_token === stored.refresh_token) throw error;
+          stored = current;
+          next = spent(current) ? await refresh(current) : undefined;
+        }
+        if (next) {
+          stored = { ...stored, ...next };
+          // Persist before use: the old refresh token is already burned.
+          await writeTokenStore(cfg.storePath, stored);
+        }
+      }
+      cached = stored;
+      return stored.access_token;
+    });
+  const single = (force: boolean, rejected?: string): Promise<string> =>
+    (pending ??= load(force, rejected).finally(() => {
       pending = undefined;
     }));
 
   return {
     getToken: async () => (cached && fresh(cached) ? cached.access_token : single(false)),
     refreshToken: async () => {
+      const rejected = cached?.access_token;
       cached = undefined;
-      return single(true);
+      return single(true, rejected);
     },
   };
 }
 
-/** stdio startup only. Throws rather than leave the server on the app token. */
+/** stdio startup only. Throws rather than leave the server on the app token.
+ * The API app's id and secret come from the environment, else from the store. */
 export async function enableUserAuth(): Promise<void> {
+  const storePath = tokenStorePath();
+  const clientId = process.env.NINJAONE_CLIENT_ID || undefined;
+  const clientSecret = process.env.NINJAONE_CLIENT_SECRET || undefined;
+  if (!clientId || !clientSecret) {
+    const stored = await readTokenStore(storePath);
+    const app = {
+      clientId: clientId ?? stored.client_id,
+      clientSecret: clientSecret ?? stored.client_secret,
+    };
+    if (!app.clientId || !app.clientSecret) {
+      throw new Error(
+        `NINJAONE_AUTH=user: no client id and secret in the environment or in ${storePath}. ${RERUN}`
+      );
+    }
+    setStoredAppCredentials(app as AppCredentials);
+  }
   const creds = getCredentials();
   if (!creds) {
-    throw new Error(
-      "NINJAONE_AUTH=user requires NINJAONE_CLIENT_ID and NINJAONE_CLIENT_SECRET."
-    );
+    throw new Error("NINJAONE_AUTH=user: could not resolve credentials.");
   }
   setUserTokenProvider(
-    createUserTokenProvider({
-      clientId: creds.clientId,
-      clientSecret: creds.clientSecret,
-      baseUrl: creds.baseUrl,
-      storePath: tokenStorePath(),
-    })
+    createUserTokenProvider({ baseUrl: creds.baseUrl, storePath, clientId, clientSecret })
   );
   // Builds the client now, so an SDK without the expected internals stops startup.
   await getClient();

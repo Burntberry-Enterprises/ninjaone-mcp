@@ -94,6 +94,17 @@ export interface UserTokenProvider {
 }
 
 let _userTokenProvider: UserTokenProvider | null = null;
+let _storedApp: { clientId: string; clientSecret: string } | null = null;
+
+/**
+ * Technician-login mode only: the API app's id and secret as saved in the
+ * token store, used for whichever of NINJAONE_CLIENT_ID / _SECRET is unset.
+ */
+export function setStoredAppCredentials(
+  app: { clientId: string; clientSecret: string } | null
+): void {
+  _storedApp = app;
+}
 
 /**
  * Technician-login mode (NINJAONE_AUTH=user). Set only by the stdio
@@ -102,6 +113,9 @@ let _userTokenProvider: UserTokenProvider | null = null;
 export function setUserTokenProvider(provider: UserTokenProvider | null): void {
   _userTokenProvider = provider;
   _client = null;
+  if (!provider) {
+    _storedApp = null;
+  }
 }
 
 /**
@@ -137,8 +151,8 @@ export function getCredentials(): NinjaOneCredentials | null {
     return scoped;
   }
 
-  const clientId = process.env.NINJAONE_CLIENT_ID;
-  const clientSecret = process.env.NINJAONE_CLIENT_SECRET;
+  const clientId = process.env.NINJAONE_CLIENT_ID || _storedApp?.clientId;
+  const clientSecret = process.env.NINJAONE_CLIENT_SECRET || _storedApp?.clientSecret;
 
   if (!clientId || !clientSecret) {
     logger.warn("Missing credentials", {

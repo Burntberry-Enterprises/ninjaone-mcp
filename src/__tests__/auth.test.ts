@@ -84,7 +84,11 @@ describe("npm run auth", () => {
       url.searchParams.get("code_challenge")
     );
 
-    expect(JSON.parse(await readFile(storePath, "utf8")).refresh_token).toBe("ref-1");
+    expect(JSON.parse(await readFile(storePath, "utf8"))).toMatchObject({
+      refresh_token: "ref-1",
+      client_id: "cid",
+      client_secret: "csecret",
+    });
     expect((await stat(storePath)).mode & 0o777).toBe(0o600);
     expect(lines.join("\n")).not.toMatch(/acc-1|ref-1|csecret|the-code/);
   });
