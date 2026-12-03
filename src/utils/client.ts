@@ -75,14 +75,57 @@ export function runWithCredentials<T>(creds: NinjaOneCredentials, fn: () => T): 
 export async function createClientDirect(
   creds: NinjaOneCredentials
 ): Promise<NinjaOneClient> {
-  return new NinjaOneClient({
-    clientId: creds.clientId,
-    clientSecret: creds.clientSecret,
-    baseUrl: creds.baseUrl,
-    // Passing `undefined` leaves the SDK default intact; passing `[]` would
-    // send an empty `scope` parameter, which is a different request.
-    ...(creds.scopes ? { scopes: creds.scopes } : {}),
-  });
+  return applyUserAuth(
+    new NinjaOneClient({
+      clientId: creds.clientId,
+      clientSecret: creds.clientSecret,
+      baseUrl: creds.baseUrl,
+      // Passing `undefined` leaves the SDK default intact; passing `[]` would
+      // send an empty `scope` parameter, which is a different request.
+      ...(creds.scopes ? { scopes: creds.scopes } : {}),
+    })
+  );
+}
+
+/** The two AuthManager methods the SDK's HTTP client calls. */
+export interface UserTokenProvider {
+  getToken(): Promise<string>;
+  refreshToken(): Promise<string>;
+}
+
+let _userTokenProvider: UserTokenProvider | null = null;
+
+/**
+ * Technician-login mode (NINJAONE_AUTH=user). Set only by the stdio
+ * entrypoint, via utils/user-auth.ts; HTTP and Worker entrypoints never call it.
+ */
+export function setUserTokenProvider(provider: UserTokenProvider | null): void {
+  _userTokenProvider = provider;
+  _client = null;
+}
+
+/**
+ * Point a client's token acquisition at the technician token. The SDK takes no
+ * token provider, and `authManager` is TypeScript-private rather than
+ * `#private` (same seam as `httpClientOf` in ticketing-api.ts). Throws if the
+ * SDK shape changed: a client left alone would silently use the app token.
+ * Request-scoped (gateway/Worker) credentials are never touched.
+ */
+function applyUserAuth(client: NinjaOneClient): NinjaOneClient {
+  if (!_userTokenProvider || credentialStore.getStore()) {
+    return client;
+  }
+  const auth = (client as unknown as { authManager?: Partial<UserTokenProvider> }).authManager;
+  if (!auth || typeof auth.getToken !== "function" || typeof auth.refreshToken !== "function") {
+    throw new Error(
+      "NINJAONE_AUTH=user cannot be applied: this build of @wyre-ai/node-ninjaone no longer " +
+        "exposes authManager.getToken/refreshToken. Refusing to fall back to the " +
+        "client-credentials token."
+    );
+  }
+  auth.getToken = _userTokenProvider.getToken;
+  auth.refreshToken = _userTokenProvider.refreshToken;
+  return client;
 }
 
 /**
@@ -178,12 +221,14 @@ export async function getClient(): Promise<NinjaOneClient> {
         baseUrl: creds.baseUrl,
         scopes: creds.scopes ?? "sdk default (monitoring, management)",
       });
-      _client = new NinjaOneClient({
-        clientId: creds.clientId,
-        clientSecret: creds.clientSecret,
-        baseUrl: creds.baseUrl,
-        ...(creds.scopes ? { scopes: creds.scopes } : {}),
-      });
+      _client = applyUserAuth(
+        new NinjaOneClient({
+          clientId: creds.clientId,
+          clientSecret: creds.clientSecret,
+          baseUrl: creds.baseUrl,
+          ...(creds.scopes ? { scopes: creds.scopes } : {}),
+        })
+      );
       _credentials = creds;
     } catch (error) {
       logger.error("Failed to create NinjaOne client", {

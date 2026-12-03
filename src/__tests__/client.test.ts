@@ -546,4 +546,61 @@ describe("NinjaOne Client Utilities", () => {
       expect(envClientAgain).toBe(envClient);
     });
   });
+  describe("user token provider seam", () => {
+    const provider = {
+      getToken: () => Promise.resolve("user"),
+      refreshToken: () => Promise.resolve("user"),
+    };
+    const env = () => {
+      process.env.NINJAONE_CLIENT_ID = "env-id";
+      process.env.NINJAONE_CLIENT_SECRET = "env-secret";
+    };
+    afterEach(() => clientModule.setUserTokenProvider(null));
+
+    it.each([
+      ["no authManager", {}],
+      ["no getToken", { authManager: { refreshToken: () => {} } }],
+      ["no refreshToken", { authManager: { getToken: () => {} } }],
+    ])("refuses to build a client when the SDK has %s", async (_label, shape) => {
+      env();
+      NinjaOneClientMock.mockImplementation(function () {
+        return shape;
+      });
+      clientModule.setUserTokenProvider(provider);
+
+      await expect(getClient()).rejects.toThrow(/NINJAONE_AUTH=user cannot be applied/);
+      await expect(
+        clientModule.createClientDirect(getCredentials()!)
+      ).rejects.toThrow(/NINJAONE_AUTH=user cannot be applied/);
+    });
+
+    it("replaces both token methods when the SDK shape is as expected", async () => {
+      env();
+      const authManager = { getToken: () => {}, refreshToken: () => {} };
+      NinjaOneClientMock.mockImplementation(function () {
+        return { authManager };
+      });
+      clientModule.setUserTokenProvider(provider);
+
+      await getClient();
+
+      expect(authManager.getToken).toBe(provider.getToken);
+      expect(authManager.refreshToken).toBe(provider.refreshToken);
+    });
+
+    it("leaves the SDK's own token methods alone without a provider", async () => {
+      env();
+      const getToken = () => {};
+      const refreshToken = () => {};
+      const authManager = { getToken, refreshToken };
+      NinjaOneClientMock.mockImplementation(function () {
+        return { authManager };
+      });
+
+      await getClient();
+
+      expect(authManager.getToken).toBe(getToken);
+      expect(authManager.refreshToken).toBe(refreshToken);
+    });
+  });
 });

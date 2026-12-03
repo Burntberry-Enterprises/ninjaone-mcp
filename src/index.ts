@@ -47,6 +47,7 @@ import {
   scriptPolicyHeadersTrusted,
 } from "./mcp-server.js";
 import { preflightAuthCheck } from "./utils/client.js";
+import { enableUserAuth, isUserAuthRequested } from "./utils/user-auth.js";
 import { logger } from "./utils/logger.js";
 import { verifyS2sHeader, S2S_HEADER } from "./s2s-verify.js";
 
@@ -156,6 +157,12 @@ function startStdioTransport(): void {
  * exactly like the previous per-request Server + Transport wiring.
  */
 export async function startHttpTransport(): Promise<HttpServer> {
+  // A technician token must never be served to remote callers.
+  if (isUserAuthRequested()) {
+    throw new Error(
+      "NINJAONE_AUTH=user is stdio-only: refusing to start the HTTP transport with a technician login."
+    );
+  }
   const s2sSecret = resolveHttpS2sSecret();
   const port = parseInt(process.env.MCP_HTTP_PORT || "8080", 10);
   const host = resolveListenHost(s2sSecret);
@@ -313,6 +320,9 @@ async function main() {
     process.on("SIGINT", shutdown);
     process.on("SIGTERM", shutdown);
   } else {
+    if (isUserAuthRequested()) {
+      await enableUserAuth();
+    }
     startStdioTransport();
   }
 }
