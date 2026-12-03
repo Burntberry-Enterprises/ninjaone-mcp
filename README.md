@@ -79,7 +79,7 @@ Copy [`.env.example`](.env.example) and set the variables below.
 | `NINJAONE_CLIENT_SECRET` | For stdio and `AUTH_MODE=env` | OAuth 2.0 Client Secret |
 | `NINJAONE_REGION` | No | Region: `us` (default), `eu`, `oc`, `ca`, `us2`, `fed`, or `jp` |
 | `NINJAONE_SCOPES` | No | OAuth scopes to request. Defaults to `monitoring,management`. Set this if your API app is granted a narrower set — see [OAuth scopes](#oauth-scopes) |
-| `NINJAONE_AUTH` | No | Set to `user` for a technician login instead of client credentials. stdio only — see [Technician login](#technician-login-stdio-only) |
+| `NINJAONE_AUTH` | No | Set to `user` for a technician login instead of client credentials. stdio only — see [Technician login](#technician-login-stdio-only). Any other non-empty value stops startup |
 | `NINJAONE_TOKEN_STORE` | No | Token store for `NINJAONE_AUTH=user`. Defaults to `~/.config/ninjaone-mcp/token.json` |
 | `NINJAONE_AUTH_PORT` | No | Loopback port `npm run auth` listens on. Defaults to `8765`; must match the app's redirect URI |
 | `MCP_TRANSPORT` | No | `stdio` (default) or `http` |
@@ -130,7 +130,7 @@ NinjaOne refuses some calls to a client-credentials token: `POST /v2/ticketing/t
    | Scopes | Monitoring, Management (add Control to run scripts) |
    | Allowed grant types | Authorization Code, Refresh Token |
 
-2. Log in once. The command prints a URL, waits for the browser redirect on `127.0.0.1`, and writes the token store (`0600`):
+2. Log in once. The command prints a URL, waits for the browser redirect on `127.0.0.1`, and writes the token store (`0600`), including the client id and secret:
 
    ```bash
    export NINJAONE_CLIENT_ID="your-client-id"
@@ -138,11 +138,20 @@ NinjaOne refuses some calls to a client-credentials token: `POST /v2/ticketing/t
    npm run auth
    ```
 
-3. Start the server with `NINJAONE_AUTH=user` and the same `NINJAONE_CLIENT_ID`, `NINJAONE_CLIENT_SECRET` and `NINJAONE_REGION`.
+3. Start the server with `NINJAONE_AUTH=user` and `NINJAONE_REGION`. The client id and secret are read from the token store; `NINJAONE_CLIENT_ID` / `NINJAONE_CLIENT_SECRET` override it when set.
+
+   ```bash
+   claude mcp add ninjaone \
+     -e NINJAONE_AUTH=user \
+     -e NINJAONE_REGION=us \
+     -e NINJAONE_ALLOWED_SCRIPT_IDS=SCRIPT:1234 \
+     -- node /path/to/ninjaone-mcp/dist/index.js
+   ```
 
 Notes:
 
-- **Do not share the API app or the token store with another program.** Each refresh returns a new refresh token and burns the old one, so a second holder breaks both.
+- **Do not share the API app with another program.** Each refresh returns a new refresh token and burns the old one, so a second holder breaks both.
+- Several stdio servers on one machine may share one token store: refreshes take `token.json.lock` (broken after 30 s if its holder died), and a server whose refresh token was already spent follows the one in the store.
 - When NinjaOne rejects the refresh token, tool calls fail with a message to run `npm run auth` again. The server never falls back to client credentials.
 - The login requests `NINJAONE_SCOPES` (default `monitoring management`) plus `offline_access`. For `ninjaone_scripts_run`, grant Control on the app and log in with `NINJAONE_SCOPES=monitoring,management,control`. Whether a technician token is accepted for script runs is unmeasured.
 - `ninjaone_scripts_run` keeps its allowlist (`NINJAONE_ALLOWED_SCRIPT_IDS`) and confirmation step in this mode.

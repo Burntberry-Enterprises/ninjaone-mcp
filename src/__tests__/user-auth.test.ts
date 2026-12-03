@@ -3,7 +3,7 @@
  * and the seam into the real SDK client. `fetch` is stubbed; the SDK is real.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -79,9 +79,18 @@ describe("mode selection", () => {
   it("is off unless NINJAONE_AUTH=user", () => {
     expect(isUserAuthRequested({})).toBe(false);
     expect(isUserAuthRequested({ NINJAONE_AUTH: "" })).toBe(false);
-    expect(isUserAuthRequested({ NINJAONE_AUTH: "client" })).toBe(false);
+    expect(isUserAuthRequested({ NINJAONE_AUTH: "  " })).toBe(false);
     expect(isUserAuthRequested({ NINJAONE_AUTH: " User " })).toBe(true);
   });
+
+  it.each(["usr", "client", "true", "user2"])(
+    "refuses the unknown value %s instead of running on client credentials",
+    (value) => {
+      expect(() => isUserAuthRequested({ NINJAONE_AUTH: value })).toThrow(
+        /NINJAONE_AUTH.*unset or "user"/
+      );
+    }
+  );
 
   it("defaults the store under ~/.config and honours NINJAONE_TOKEN_STORE", () => {
     expect(tokenStorePath({})).toMatch(/\/\.config\/ninjaone-mcp\/token\.json$/);
@@ -158,6 +167,9 @@ describe("authorization-code exchange", () => {
     const saved = await readStore();
     expect(saved.access_token).toBe("acc-1");
     expect(saved.refresh_token).toBe("ref-1");
+    expect(saved.client_id).toBe("cid");
+    expect(saved.client_secret).toBe("csecret");
+    expect((await stat(storePath)).mode & 0o777).toBe(0o600);
     expect(saved.expires_at).toBeGreaterThan(Date.now() + 3500_000);
     expect(saved.expires_at).toBeLessThanOrEqual(Date.now() + 3600_000);
   });
@@ -198,11 +210,13 @@ describe("runtime token provider", () => {
 
   it("does not hand out the new access token when the rotation cannot be persisted", async () => {
     await store("acc-old", "ref-1", 0);
-    await chmod(join(dir, "cfg"), 0o500);
+    await mkdir(`${storePath}.${process.pid}.tmp`);
     fetchMock.mockResolvedValue(
       json(200, { access_token: "acc-2", refresh_token: "ref-2", expires_in: 3600 })
     );
-    await expect(createUserTokenProvider(cfg()).getToken()).rejects.toThrow(/EACCES|EPERM/);
+    await expect(createUserTokenProvider(cfg()).getToken()).rejects.toThrow(/EISDIR/);
+    expect(tokenCalls()).toHaveLength(1);
+    await expect(stat(`${storePath}.lock`)).rejects.toThrow();
   });
 
   it("makes one refresh for concurrent callers", async () => {
@@ -296,6 +310,193 @@ describe("runtime token provider", () => {
     await provider.getToken().catch(() => {});
     expect(tokenCalls()).toHaveLength(2);
     expect(logged.join("\n")).not.toMatch(/acc-old|acc-2|ref-1|ref-2|csecret/);
+  });
+});
+
+describe("two processes on one store", () => {
+  const slowRotation = (delayMs = 40) =>
+    fetchMock.mockImplementation(
+      () =>
+        new Promise((resolve) =>
+          setTimeout(
+            () =>
+              resolve(json(200, { access_token: "acc-2", refresh_token: "ref-2", expires_in: 3600 })),
+            delayMs
+          )
+        )
+    );
+
+  it("makes exactly one refresh; the loser adopts the winner's tokens", async () => {
+    await store("acc-old", "ref-1", 0);
+    slowRotation();
+    const a = createUserTokenProvider(cfg());
+    const b = createUserTokenProvider(cfg());
+
+    expect(await Promise.all([a.getToken(), b.getToken()])).toEqual(["acc-2", "acc-2"]);
+
+    expect(tokenCalls()).toHaveLength(1);
+    expect(tokenCalls()[0].form.get("refresh_token")).toBe("ref-1");
+    expect((await readStore()).refresh_token).toBe("ref-2");
+    await expect(stat(`${storePath}.lock`)).rejects.toThrow();
+  });
+
+  it("after a 401, adopts a token another process already rotated instead of refreshing again", async () => {
+    await store("acc-revoked", "ref-1", 3600_000);
+    const a = createUserTokenProvider(cfg());
+    expect(await a.getToken()).toBe("acc-revoked");
+    await store("acc-other", "ref-other", 3600_000);
+
+    expect(await a.refreshToken()).toBe("acc-other");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("after a 401 on the token still in the store, refreshes", async () => {
+    await store("acc-revoked", "ref-1", 3600_000);
+    slowRotation(0);
+    const a = createUserTokenProvider(cfg());
+    expect(await a.getToken()).toBe("acc-revoked");
+
+    expect(await a.refreshToken()).toBe("acc-2");
+    expect(tokenCalls()).toHaveLength(1);
+  });
+
+  it("waits for a live lock and breaks a stale one", async () => {
+    await store("acc-old", "ref-1", 0);
+    slowRotation(0);
+    await writeFile(`${storePath}.lock`, "");
+
+    // Live lock: no refresh while it is held.
+    let settled = false;
+    const waiting = createUserTokenProvider(cfg())
+      .getToken()
+      .finally(() => (settled = true));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(settled).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Stale lock (holder died): broken, then the refresh proceeds.
+    const old = new Date(Date.now() - 31_000);
+    await utimes(`${storePath}.lock`, old, old);
+    expect(await waiting).toBe("acc-2");
+    expect(tokenCalls()).toHaveLength(1);
+    await expect(stat(`${storePath}.lock`)).rejects.toThrow();
+  });
+
+  it("on a rejection, adopts the fresh tokens another holder stored meanwhile", async () => {
+    await store("acc-old", "ref-1", 0);
+    fetchMock.mockImplementation(async () => {
+      await store("acc-winner", "ref-winner", 3600_000);
+      return json(400, { error: "invalid_token" });
+    });
+
+    expect(await createUserTokenProvider(cfg()).getToken()).toBe("acc-winner");
+    expect(tokenCalls()).toHaveLength(1);
+    expect((await readStore()).refresh_token).toBe("ref-winner");
+  });
+
+  it("on a rejection, retries once with a different stored refresh token", async () => {
+    await store("acc-old", "ref-1", 0);
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      const presented = new URLSearchParams(String(init.body)).get("refresh_token");
+      if (presented === "ref-1") {
+        await store("acc-winner-expired", "ref-winner", 0);
+        return json(400, { error: "invalid_token" });
+      }
+      if (presented === "ref-winner") {
+        return json(200, { access_token: "acc-3", refresh_token: "ref-3", expires_in: 3600 });
+      }
+      return json(400, { error: "invalid_token" });
+    });
+
+    expect(await createUserTokenProvider(cfg()).getToken()).toBe("acc-3");
+    expect(tokenCalls().map((c) => c.form.get("refresh_token"))).toEqual(["ref-1", "ref-winner"]);
+    expect((await readStore()).refresh_token).toBe("ref-3");
+  });
+
+  it("a genuine rejection still fails closed after one call, and releases the lock", async () => {
+    await store("acc-old", "ref-dead", 0);
+    fetchMock.mockImplementation(async () => json(400, { error: "invalid_token" }));
+
+    await expect(createUserTokenProvider(cfg()).getToken()).rejects.toThrow(/npm run auth/);
+    expect(tokenCalls()).toHaveLength(1);
+    await expect(stat(`${storePath}.lock`)).rejects.toThrow();
+  });
+});
+
+describe("client id and secret from the store", () => {
+  const storeWithApp = (id: string, secret: string) =>
+    writeTokenStore(storePath, {
+      access_token: "acc-old",
+      refresh_token: "ref-1",
+      expires_at: 0,
+      client_id: id,
+      client_secret: secret,
+    });
+  const rotation = () =>
+    fetchMock.mockImplementation(async () =>
+      json(200, { access_token: "acc-2", refresh_token: "ref-2", expires_in: 3600 })
+    );
+  const env = () => {
+    process.env.NINJAONE_AUTH = "user";
+    process.env.NINJAONE_TOKEN_STORE = storePath;
+    delete process.env.NINJAONE_CLIENT_ID;
+    delete process.env.NINJAONE_CLIENT_SECRET;
+    delete process.env.NINJAONE_REGION;
+    delete process.env.NINJAONE_SCOPES;
+  };
+
+  it("runs without the env vars, refreshes with the stored pair and keeps it in the store", async () => {
+    env();
+    await storeWithApp("stored-id", "stored-secret");
+    rotation();
+
+    await enableUserAuth();
+    expect(getCredentials()).toMatchObject({ clientId: "stored-id", clientSecret: "stored-secret" });
+    await (await getClient()).organizations.list({ pageSize: 1 });
+
+    const [call] = tokenCalls();
+    expect(call.form.get("grant_type")).toBe("refresh_token");
+    expect(call.form.get("client_id")).toBe("stored-id");
+    expect(call.form.get("client_secret")).toBe("stored-secret");
+    expect(await readStore()).toMatchObject({
+      refresh_token: "ref-2",
+      client_id: "stored-id",
+      client_secret: "stored-secret",
+    });
+  });
+
+  it("lets the environment win over the store", async () => {
+    env();
+    process.env.NINJAONE_CLIENT_ID = "env-id";
+    process.env.NINJAONE_CLIENT_SECRET = "env-secret";
+    await storeWithApp("stored-id", "stored-secret");
+    rotation();
+
+    await enableUserAuth();
+    await (await getClient()).organizations.list({ pageSize: 1 });
+
+    const [call] = tokenCalls();
+    expect(call.form.get("client_id")).toBe("env-id");
+    expect(call.form.get("client_secret")).toBe("env-secret");
+  });
+
+  it("refuses to start when neither the environment nor the store has the pair", async () => {
+    env();
+    await store("acc", "ref-1", 3600_000);
+    await expect(enableUserAuth()).rejects.toThrow(/client id and secret.*npm run auth/);
+    expect(getCredentials()).toBeNull();
+  });
+
+  it("refuses to start without env vars and without a store", async () => {
+    env();
+    await expect(enableUserAuth()).rejects.toThrow(/npm run auth/);
+  });
+
+  it("does not read the stored pair outside user mode", async () => {
+    env();
+    delete process.env.NINJAONE_AUTH;
+    await storeWithApp("stored-id", "stored-secret");
+    expect(getCredentials()).toBeNull();
   });
 });
 
@@ -400,12 +601,6 @@ describe("SDK seam (real @wyre-ai/node-ninjaone)", () => {
     expect(bearerOf(api)).toBe("Bearer app-token");
   });
 
-  it("requires the client id and secret in user mode", async () => {
-    userEnv();
-    delete process.env.NINJAONE_CLIENT_SECRET;
-    await expect(enableUserAuth()).rejects.toThrow(/NINJAONE_CLIENT_SECRET/);
-  });
-
   it("leaves the default mode on client credentials", async () => {
     userEnv();
     delete process.env.NINJAONE_AUTH;
@@ -435,6 +630,14 @@ describe("HTTP transport", () => {
     process.env.MCP_HTTP_PORT = "0";
     await expect(startHttpTransport()).rejects.toThrow(/NINJAONE_AUTH=user.*stdio/);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses to start with an unknown NINJAONE_AUTH value", async () => {
+    process.env.NINJAONE_AUTH = "usr";
+    process.env.CONDUIT_S2S_SECRET = "0123456789abcdef0123456789abcdef";
+    process.env.AUTH_MODE = "env";
+    process.env.MCP_HTTP_PORT = "0";
+    await expect(startHttpTransport()).rejects.toThrow(/NINJAONE_AUTH.*unset or "user"/);
   });
 
   it("refuses in gateway mode too", async () => {
