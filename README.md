@@ -154,7 +154,7 @@ Notes:
 - Several stdio servers on one machine may share one token store: refreshes take `token.json.lock` (broken after 30 s if its holder died), and a server whose refresh token was already spent follows the one in the store.
 - When NinjaOne rejects the refresh token, tool calls fail with a message to run `npm run auth` again. The server never falls back to client credentials.
 - The login requests `NINJAONE_SCOPES` (default `monitoring management`) plus `offline_access`. For `ninjaone_scripts_run`, grant Control on the app and log in with `NINJAONE_SCOPES=monitoring,management,control`. Whether a technician token is accepted for script runs is unmeasured.
-- `ninjaone_scripts_run` keeps its allowlist (`NINJAONE_ALLOWED_SCRIPT_IDS`) and confirmation step in this mode.
+- `ninjaone_scripts_run` keeps its allowlist (`NINJAONE_ALLOWED_SCRIPT_IDS`) and confirmation step in this mode. The allowlist is comma-separated `SCRIPT:<id>` / `ACTION:<uid>` keys; a bare `*` allows every script and action (confirmation still applies). Unset or empty denies all.
 - `MCP_TRANSPORT=http` refuses to start with `NINJAONE_AUTH=user`. Gateway and Worker requests always use their own client credentials.
 - `@wyre-ai/node-ninjaone` has no token-provider option, so this mode replaces two methods on the SDK client's internal `authManager` and refuses to start if they are missing. Follow-up: add a `tokenProvider` option to the SDK and use it here.
 

@@ -179,6 +179,41 @@ describe("Scripts Domain Handler", () => {
       expect(result.isError).toBeUndefined();
     });
 
+    it.each([
+      ["a script", { device_id: 101, type: "SCRIPT", id: 5555 }, "SCRIPT:5555"],
+      ["an action", { device_id: 101, type: "ACTION", uid: "uid-7" }, "ACTION:uid-7"],
+    ])("allows %s not listed by key when the allowlist holds *", async (_label, args, key) => {
+      currentCreds = baseCreds({ allowedScriptIds: new Set(["*"]) });
+      mockElicitConfirmation.mockResolvedValue({ status: "accepted", confirm: true });
+      mockScriptsRun.mockResolvedValue(undefined);
+
+      const result = await scriptsHandler.handleCall("ninjaone_scripts_run", args);
+
+      expect(mockElicitConfirmation).toHaveBeenCalledTimes(1);
+      expect(mockElicitConfirmation.mock.calls[0]?.[0] as string).toContain(`Script: ${key}`);
+      expect(mockScriptsRun).toHaveBeenCalledTimes(1);
+      expect(result.isError).toBeUndefined();
+    });
+
+    it("still requires confirmation under *: a decline does not run", async () => {
+      currentCreds = baseCreds({ allowedScriptIds: new Set(["*"]) });
+      mockElicitConfirmation.mockResolvedValue({ status: "declined" });
+
+      await scriptsHandler.handleCall("ninjaone_scripts_run", runArgs);
+
+      expect(mockScriptsRun).not.toHaveBeenCalled();
+    });
+
+    it("still refuses an unauthenticated HTTP caller under *", async () => {
+      currentCreds = baseCreds({ allowedScriptIds: new Set(["*"]) });
+
+      const result = await callRun(runArgs, { effect: "deny", reason: "unauthenticated" });
+
+      expect(result.isError).toBe(true);
+      expect(mockElicitConfirmation).not.toHaveBeenCalled();
+      expect(mockScriptsRun).not.toHaveBeenCalled();
+    });
+
     it("records the upstream statusCode in the audit log when the vendor call fails with a NinjaOneError, and rethrows", async () => {
       currentCreds = baseCreds({ allowedScriptIds: new Set(["SCRIPT:1234"]) });
       mockElicitConfirmation.mockResolvedValue({ status: "accepted", confirm: true });
