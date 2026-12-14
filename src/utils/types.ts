@@ -131,7 +131,12 @@ export function parseScopes(raw: string | undefined): NinjaOneScope[] | undefine
  * "SCRIPT:1234,ACTION:9f2b6e2e-....". A bare number/uuid without its
  * "SCRIPT:"/"ACTION:" prefix is dropped (with a warning) rather than guessed
  * at, since id and uid are different identifier spaces.
+ *
+ * A bare "*" entry (ALLOW_ALL_SCRIPTS) allows every script and action. It
+ * must be set explicitly; nothing defaults to it.
  */
+export const ALLOW_ALL_SCRIPTS = "*";
+
 export function parseAllowedScriptIds(raw: string | undefined): Set<string> {
   const trimmed = raw?.trim();
   if (!trimmed || CONFIG_PLACEHOLDER.test(trimmed)) {
@@ -146,6 +151,10 @@ export function parseAllowedScriptIds(raw: string | undefined): Set<string> {
   const valid: string[] = [];
   const invalid: string[] = [];
   for (const entry of entries) {
+    if (entry === ALLOW_ALL_SCRIPTS) {
+      valid.push(ALLOW_ALL_SCRIPTS);
+      continue;
+    }
     const [type, ...rest] = entry.split(":");
     const identifier = rest.join(":");
     if ((type === "SCRIPT" || type === "ACTION") && identifier.length > 0) {
@@ -158,7 +167,7 @@ export function parseAllowedScriptIds(raw: string | undefined): Set<string> {
   if (invalid.length > 0) {
     logger.warn("Ignoring malformed NinjaOne allowed-script-id entries", {
       ignored: invalid,
-      expectedFormat: "SCRIPT:<id> or ACTION:<uid>",
+      expectedFormat: "SCRIPT:<id>, ACTION:<uid>, or *",
     });
   }
 

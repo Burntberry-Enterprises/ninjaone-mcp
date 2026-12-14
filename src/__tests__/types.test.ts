@@ -8,6 +8,7 @@ import {
   isValidRegion,
   getBaseUrlForRegion,
   parseScopes,
+  parseAllowedScriptIds,
 } from "../utils/types.js";
 
 describe("Type Utilities", () => {
@@ -118,6 +119,29 @@ describe("Type Utilities", () => {
     it("returns undefined when nothing valid remains, falling back to the default", () => {
       expect(parseScopes("bogus")).toBeUndefined();
       expect(parseScopes("bogus,nonsense")).toBeUndefined();
+    });
+  });
+  describe("parseAllowedScriptIds", () => {
+    it("denies everything when unset, blank, or a placeholder", () => {
+      expect(parseAllowedScriptIds(undefined)).toEqual(new Set());
+      expect(parseAllowedScriptIds("  ")).toEqual(new Set());
+      expect(parseAllowedScriptIds("${NINJAONE_ALLOWED_SCRIPT_IDS}")).toEqual(new Set());
+    });
+
+    it("keeps prefixed keys and drops bare ids", () => {
+      expect(parseAllowedScriptIds("SCRIPT:92, ACTION:abc-1, 93")).toEqual(
+        new Set(["SCRIPT:92", "ACTION:abc-1"])
+      );
+    });
+
+    it("keeps a bare * as the allow-all entry, alone or mixed", () => {
+      expect(parseAllowedScriptIds("*")).toEqual(new Set(["*"]));
+      expect(parseAllowedScriptIds("SCRIPT:92,*")).toEqual(new Set(["SCRIPT:92", "*"]));
+    });
+
+    it("does not treat partial wildcards as allow-all", () => {
+      expect(parseAllowedScriptIds("**, *SCRIPT, all")).toEqual(new Set());
+      expect(parseAllowedScriptIds("SCRIPT:*")).toEqual(new Set(["SCRIPT:*"]));
     });
   });
 });

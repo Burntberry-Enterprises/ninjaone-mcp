@@ -15,7 +15,8 @@
  * 2. Per-org script allowlist (checked against NINJAONE_ALLOWED_SCRIPT_IDS /
  *    the gateway's X-Ninja-Allowed-Script-Ids header). Unset, empty, or
  *    unparseable means deny-all, never allow-all -- there is no implicit
- *    default here, unlike scopes/region.
+ *    default here, unlike scopes/region. An explicit "*" entry allows every
+ *    script and action; layers 1, 3 and 4 still apply.
  * 3. Explicit confirmation before executing -- via MCP elicitation when the
  *    client supports it, otherwise a required `confirm: true` tool argument.
  *    The prompt shows the device, script, parameters, and run-as role that
@@ -32,6 +33,7 @@
  */
 import type { Tool } from "@modelcontextprotocol/server";
 import type { CallToolResult, DomainHandler } from "../utils/types.js";
+import { ALLOW_ALL_SCRIPTS } from "../utils/types.js";
 import type { ScriptEntryType } from "@wyre-ai/node-ninjaone";
 import { NinjaOneError } from "@wyre-ai/node-ninjaone";
 import { getClient, getCredentials, createClientDirect } from "../utils/client.js";
@@ -312,7 +314,7 @@ async function handleCall(
       // Layer 2: per-org allowlist. Unset/empty/unparseable means deny-all --
       // see parseAllowedScriptIds, there is no implicit "allow" default here.
       const allowed = creds.allowedScriptIds;
-      if (!allowed || allowed.size === 0 || !allowed.has(key)) {
+      if (!allowed || !(allowed.has(key) || allowed.has(ALLOW_ALL_SCRIPTS))) {
         auditScriptRun({
           deviceId,
           scriptKey: key,
